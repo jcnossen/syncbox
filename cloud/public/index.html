@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Syncbox — Zero-Knowledge P2P Vault</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">SB</div>
+      <div>
+        <h1>Syncbox</h1>
+        <span class="subtitle">Zero-Knowledge P2P Storage &amp; Sync</span>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <div id="zk-badge" class="badge badge-warn">Vault Locked</div>
+      <div id="user-pill" class="user-pill hidden"></div>
+      <button id="btn-logout" class="btn btn-ghost hidden">Sign Out</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Zero-knowledge security strip -->
+    <div class="zk-strip">
+      <strong>End-to-End Encrypted in Browser:</strong>
+      Vault keys &amp; share fragment keys (<code>#k=...</code>) never leave your browser and are never sent to Cloudflare.
+    </div>
+
+    <!-- Auth Panel -->
+    <section id="auth-section" class="card hidden">
+      <h2 id="auth-title">Sign in to Syncbox</h2>
+      <p id="auth-desc" class="muted">
+        Authenticate with your GitHub account to coordinate your devices, manage encrypted folders, and verify invited shares.
+      </p>
+      <div class="auth-actions">
+        <a id="btn-github-login" href="/auth/github" class="btn btn-primary hidden">Sign in with GitHub</a>
+      </div>
+      <div id="dev-auth-box" class="dev-auth-box hidden">
+        <h3>Local Dev Sign-In (DEV_AUTH mode)</h3>
+        <div class="row">
+          <input id="dev-login" type="text" placeholder="GitHub username (e.g. jcnossen)" value="jcnossen" />
+          <input id="dev-email" type="email" placeholder="Email (e.g. j@example.com)" value="jcnossen@example.com" />
+          <button id="btn-dev-login" class="btn btn-primary">Sign In</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Shared Folder View (activated by #share=<id>&k=<FK>) -->
+    <section id="share-section" class="card hidden">
+      <div class="section-header">
+        <div>
+          <h2 id="share-heading">Shared Folder</h2>
+          <p id="share-meta" class="muted"></p>
+        </div>
+        <div class="row">
+          <span id="share-perm-badge" class="badge badge-ok"></span>
+          <a href="/" id="btn-exit-share" class="btn btn-ghost">My Vault</a>
+        </div>
+      </div>
+      <div id="share-error" class="alert alert-error hidden"></div>
+      <div id="share-drop-zone" class="drop-zone hidden">
+        <h3>Zero-Knowledge File Drop-Box</h3>
+        <p class="muted">Files you drop here are chunked and encrypted in your browser using the link's <code>#k=</code> key before upload. Existing files in this folder remain hidden.</p>
+        <input id="share-drop-input" type="file" multiple />
+        <button id="btn-share-drop" class="btn btn-primary">Encrypt &amp; Drop Files</button>
+        <div id="share-drop-status" class="muted" style="margin-top:8px;"></div>
+      </div>
+      <div id="share-files-wrap" class="hidden">
+        <div id="share-edit-toolbar" class="toolbar hidden">
+          <input id="share-upload-input" type="file" multiple />
+          <button id="btn-share-upload" class="btn btn-primary">Encrypt &amp; Upload</button>
+          <button id="btn-share-new-note" class="btn btn-secondary">+ New Text File</button>
+        </div>
+        <table class="file-table">
+          <thead>
+            <tr><th>File</th><th>Size</th><th>Modified</th><th>Actions</th></tr>
+          </thead>
+          <tbody id="share-files-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Vault Unlock Panel -->
+    <section id="unlock-section" class="card hidden">
+      <h2>Unlock Your Vault Locally</h2>
+      <p class="muted">
+        Paste the <code>SBX1-...</code> pairing phrase from <code>syncbox keygen</code>, or generate a new vault key right here.
+        Your key is kept strictly in browser memory/storage and never uploaded.
+      </p>
+      <div class="row">
+        <input id="vault-phrase-input" type="password" class="grow" placeholder="SBX1-XXXXX-XXXXX-..." />
+        <button id="btn-unlock-vault" class="btn btn-primary">Unlock</button>
+        <button id="btn-generate-vault" class="btn btn-secondary">Generate New Key</button>
+      </div>
+      <div id="generated-phrase-box" class="code-box hidden"></div>
+      <div id="unlock-error" class="alert alert-error hidden"></div>
+    </section>
+
+    <!-- Main Dashboard (Owner Authenticated + Vault Unlocked) -->
+    <div id="dashboard" class="grid hidden">
+      <!-- Left Sidebar: Folders & Devices -->
+      <aside class="sidebar">
+        <div class="card">
+          <div class="section-header">
+            <h3>Synced Folders</h3>
+            <button id="btn-new-folder" class="btn btn-sm btn-primary">+ Folder</button>
+          </div>
+          <ul id="folder-list" class="list"></ul>
+        </div>
+
+        <div class="card">
+          <div class="section-header">
+            <h3>Devices &amp; Storage</h3>
+            <button id="btn-new-token" class="btn btn-sm btn-secondary">+ Device Token</button>
+          </div>
+          <div id="device-token-box" class="code-box hidden"></div>
+          <div id="device-list" class="device-list"></div>
+        </div>
+      </aside>
+
+      <!-- Main Explorer -->
+      <section class="main-pane">
+        <div class="card">
+          <div class="section-header">
+            <div>
+              <h2 id="active-folder-title">Select a folder</h2>
+              <p id="active-folder-sub" class="muted">Zero-knowledge decrypted view</p>
+            </div>
+            <div class="row">
+              <button id="btn-open-share" class="btn btn-secondary hidden">Share Folder</button>
+              <button id="btn-refresh" class="btn btn-ghost">Refresh</button>
+            </div>
+          </div>
+
+          <!-- Incoming File Drops Banner -->
+          <div id="drops-banner" class="alert alert-info hidden"></div>
+
+          <!-- Upload / New File Toolbar -->
+          <div id="folder-toolbar" class="toolbar hidden">
+            <input id="file-upload-input" type="file" multiple />
+            <button id="btn-upload-files" class="btn btn-primary">Encrypt &amp; Upload</button>
+            <button id="btn-new-file" class="btn btn-secondary">+ New Text File</button>
+          </div>
+
+          <table id="files-table" class="file-table hidden">
+            <thead>
+              <tr><th>File</th><th>Size</th><th>Chunks</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="files-tbody"></tbody>
+          </table>
+          <p id="empty-folder-msg" class="muted">Select or create a folder to browse your encrypted files.</p>
+        </div>
+
+        <!-- Inline File Preview / Editor -->
+        <div id="preview-card" class="card hidden">
+          <div class="section-header">
+            <h3 id="preview-title">Preview</h3>
+            <div class="row">
+              <button id="btn-save-edit" class="btn btn-sm btn-primary hidden">Save Encrypted</button>
+              <button id="btn-close-preview" class="btn btn-sm btn-ghost">Close</button>
+            </div>
+          </div>
+          <textarea id="preview-editor" class="editor hidden"></textarea>
+          <img id="preview-image" class="preview-img hidden" alt="preview" />
+        </div>
+      </section>
+    </div>
+
+    <!-- Share Modal -->
+    <div id="share-modal" class="modal hidden">
+      <div class="modal-content card">
+        <div class="section-header">
+          <h3 id="share-modal-title">Share Folder (Zero-Knowledge)</h3>
+          <button id="btn-close-share" class="btn btn-sm btn-ghost">&times;</button>
+        </div>
+        <p class="muted">
+          The folder's decryption key is embedded in the URL <code>#k=...</code> fragment, which browsers never send to Cloudflare.
+          Sharing this folder does <strong>not</strong> expose your Vault Master Key or any other folder.
+        </p>
+        <div class="form-grid">
+          <label>Permission
+            <select id="share-perm">
+              <option value="view">View Only (read &amp; download)</option>
+              <option value="drop">File Drop-Box (upload only, existing files hidden)</option>
+              <option value="edit">Can Edit (view, upload, modify &amp; delete)</option>
+            </select>
+          </label>
+          <label>Who can access
+            <select id="share-audience-type">
+              <option value="link">Anyone with the link</option>
+              <option value="github">Specific GitHub user</option>
+              <option value="email">Specific email address</option>
+            </select>
+          </label>
+          <label id="share-audience-val-wrap" class="hidden">GitHub username or Email
+            <input id="share-audience-value" type="text" placeholder="octocat or alice@example.com" />
+          </label>
+          <label>Expires in (hours, optional)
+            <input id="share-expires" type="number" min="0" placeholder="Never" />
+          </label>
+        </div>
+        <div style="margin-top:12px;">
+          <button id="btn-create-share" class="btn btn-primary">Create Zero-Knowledge Share Link</button>
+        </div>
+
+        <div id="created-share-box" class="code-box hidden" style="margin-top:14px;">
+          <div class="muted" style="margin-bottom:6px;">Shareable Link (contains client-only <code>#k=...</code> key):</div>
+          <div class="row">
+            <input id="created-share-url" type="text" readonly class="grow" />
+            <button id="btn-copy-share" class="btn btn-sm btn-secondary">Copy</button>
+          </div>
+        </div>
+
+        <h4 style="margin-top:18px;">Active Shares for this Folder</h4>
+        <div id="active-shares-list" class="shares-list"></div>
+      </div>
+    </div>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

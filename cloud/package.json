@@ -1,0 +1,20 @@
+{
+  "name": "syncbox-cloud",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local --port 8787",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply syncbox-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply syncbox-db --remote",
+    "typecheck": "tsc --noEmit",
+    "test:crypto": "node tests/test_crypto_interop.mjs",
+    "test:e2e": "node tests/test_worker_e2e.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250129.0",
+    "typescript": "^5.7.3",
+    "wrangler": "^3.107.0"
+  }
+}

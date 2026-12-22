@@ -1,0 +1,24 @@
+# Build outputs
+build/
+core/build/
+*.o
+*.a
+*.so
+*.dll
+*.exe
+
+# Node / Cloudflare Workers
+node_modules/
+cloud/node_modules/
+cloud/.wrangler/
+cloud/dist/
+cloud/.dev.vars
+
+# Runtime data & local test artifacts
+.syncbox/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+.DS_Store
