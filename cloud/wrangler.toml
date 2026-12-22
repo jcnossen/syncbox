@@ -2,6 +2,10 @@ name = "syncbox-coordinator"
 main = "src/index.ts"
 compatibility_date = "2025-01-29"
 
+routes = [
+  { pattern = "syncbox.jcnossen.nl", custom_domain = true }
+]
+
 [assets]
 directory = "./public"
 binding = "ASSETS"

@@ -9,7 +9,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#include <io.h>
+#define sbx_file_exists(p) (_access((p), 0) == 0)
+#else
 #include <unistd.h>
+#define sbx_file_exists(p) (access((p), F_OK) == 0)
+#endif
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -310,7 +317,7 @@ int main(int argc, char **argv) {
         if (strcmp(cmd, "storage-node") == 0) {
             char cfg_path[SBX_MAX_PATH];
             snprintf(cfg_path, sizeof(cfg_path), "%s/config.kv", data_dir);
-            if (access(cfg_path, F_OK) != 0) {
+            if (!sbx_file_exists(cfg_path)) {
                 const char *quota_s = arg_val(argc, argv, "--quota");
                 const char *coord   = arg_val(argc, argv, "--coordinator");
                 const char *token   = arg_val(argc, argv, "--token");
@@ -369,7 +376,7 @@ int main(int argc, char **argv) {
             (void)sbx_node_discover_and_punch(node);
             (void)sbx_node_sync_once(node);
             for (int s = 0; s < interval && !g_stop; s++) {
-                sleep(1);
+                sbx_sleep_ms(1000);
             }
         }
 

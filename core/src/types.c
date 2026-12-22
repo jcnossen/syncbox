@@ -182,6 +182,29 @@ uint64_t sbx_now_sec(void) {
     return sbx_now_ms() / 1000ULL;
 }
 
+void sbx_sleep_ms(uint32_t ms) {
+#if defined(_WIN32)
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000U);
+    ts.tv_nsec = (long)(ms % 1000U) * 1000000L;
+    nanosleep(&ts, NULL);
+#endif
+}
+
+sbx_err_t sbx_atomic_replace(const char *src_path, const char *dst_path) {
+    if (!src_path || !dst_path) return SBX_ERR_INVALID;
+#if defined(_WIN32)
+    if (!MoveFileExA(src_path, dst_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return SBX_ERR_IO;
+    }
+    return SBX_OK;
+#else
+    return rename(src_path, dst_path) == 0 ? SBX_OK : SBX_ERR_IO;
+#endif
+}
+
 sbx_err_t sbx_mkdir_p(const char *path) {
     if (!path || !path[0]) return SBX_ERR_INVALID;
     char tmp[SBX_MAX_PATH];
@@ -189,7 +212,12 @@ sbx_err_t sbx_mkdir_p(const char *path) {
     if (len >= sizeof(tmp)) return SBX_ERR_INVALID;
     memcpy(tmp, path, len + 1);
 
-    for (char *p = tmp + 1; *p; p++) {
+    size_t start = 1;
+#if defined(_WIN32)
+    /* Skip drive prefix like C:\ */
+    if (len >= 2 && tmp[1] == ':') start = 3;
+#endif
+    for (char *p = tmp + start; *p; p++) {
         if (*p == '/' || *p == '\\') {
             char saved = *p;
             *p = '\0';

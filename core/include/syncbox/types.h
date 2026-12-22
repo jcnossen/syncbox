@@ -53,7 +53,9 @@ sbx_err_t sbx_base64_decode(const char *in, size_t in_len, uint8_t *out, size_t 
 sbx_err_t sbx_random_bytes(uint8_t *buf, size_t len);
 uint64_t  sbx_now_ms(void);
 uint64_t  sbx_now_sec(void);
+void      sbx_sleep_ms(uint32_t ms);
 sbx_err_t sbx_mkdir_p(const char *path);
+sbx_err_t sbx_atomic_replace(const char *src_path, const char *dst_path);
 sbx_err_t sbx_parse_size(const char *s, uint64_t *out_bytes);
 
 #ifdef __cplusplus

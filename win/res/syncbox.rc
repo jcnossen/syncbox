@@ -1,0 +1,10 @@
+#include "resource.h"
+
+/* Icon index 0: Tray & application icon */
+IDI_APP_ICON     ICON "syncbox.ico"
+
+/* Icon index 1: Windows Explorer synced-folder badge icon (referenced by desktop.ini IconResource=<exe>,1) */
+IDI_FOLDER_BADGE ICON "syncbox_folder.ico"
+
+/* Enable Windows Visual Styles (ComCtl32 v6) & DPI awareness */
+1 24 "syncbox.manifest"

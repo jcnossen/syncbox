@@ -308,6 +308,13 @@ sbx_err_t sbx_node_add_peer(sbx_node_t *node, const sbx_peer_info_t *peer) {
     return SBX_OK;
 }
 
+size_t sbx_node_get_peers(const sbx_node_t *node, sbx_peer_info_t *out_peers, size_t max_peers) {
+    if (!node || !out_peers || max_peers == 0) return 0;
+    size_t n = node->peer_count < max_peers ? node->peer_count : max_peers;
+    memcpy(out_peers, node->peers, n * sizeof(sbx_peer_info_t));
+    return n;
+}
+
 sbx_err_t sbx_node_discover_and_punch(sbx_node_t *node) {
     if (!node) return SBX_ERR_INVALID;
 

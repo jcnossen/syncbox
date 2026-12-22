@@ -70,6 +70,7 @@ sbx_err_t sbx_node_folder_remove(const char *data_dir, const char *folder_id);
 
 /* Manually register a peer endpoint (useful for direct LAN/WAN testing without coordinator) */
 sbx_err_t sbx_node_add_peer(sbx_node_t *node, const sbx_peer_info_t *peer);
+size_t    sbx_node_get_peers(const sbx_node_t *node, sbx_peer_info_t *out_peers, size_t max_peers);
 
 /* Discover peers (LAN multicast + STUN + Coordinator heartbeat) and attempt UDP hole punching */
 sbx_err_t sbx_node_discover_and_punch(sbx_node_t *node);

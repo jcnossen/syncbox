@@ -199,7 +199,7 @@ sbx_err_t sbx_store_put(
         unlink(tmp_path);
         return SBX_ERR_IO;
     }
-    if (rename(tmp_path, path) != 0) {
+    if (sbx_atomic_replace(tmp_path, path) != SBX_OK) {
         unlink(tmp_path);
         return SBX_ERR_IO;
     }

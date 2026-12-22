@@ -18,7 +18,7 @@ import {
 } from "../public/crypto.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const syncboxBin = path.resolve(__dirname, "../../build/syncbox");
+const syncboxBin = path.resolve(__dirname, "../../build/core/syncbox");
 
 const rawJson = execFileSync(syncboxBin, ["test-vectors"], { encoding: "utf8" });
 const vec = JSON.parse(rawJson);

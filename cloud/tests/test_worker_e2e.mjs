@@ -24,7 +24,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cloudDir = path.resolve(__dirname, "..");
-const syncboxBin = path.resolve(cloudDir, "../build/syncbox");
+const syncboxBin = path.resolve(cloudDir, "../build/core/syncbox");
 const PORT = 18788;
 const BASE = `http://127.0.0.1:${PORT}`;
 

@@ -2,14 +2,18 @@
 #include "syncbox/cdc.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <io.h>
+#include <windows.h>
+#define unlink _unlink
+#else
+#include <dirent.h>
 #include <unistd.h>
 #include <utime.h>
 #endif
@@ -474,6 +478,67 @@ typedef struct {
     uint8_t                 *blob_buf;
 } scan_ctx_t;
 
+static sbx_err_t ingest_regular_file(
+    scan_ctx_t *ctx,
+    const char *rel_path,
+    const char *full_path,
+    uint64_t size_hint,
+    uint64_t mtime_ms,
+    uint32_t mode
+) {
+    if (ctx->manifest->file_count == ctx->file_cap) {
+        size_t ncap = ctx->file_cap == 0 ? 16 : ctx->file_cap * 2;
+        sbx_file_entry_t *n = (sbx_file_entry_t *)realloc(ctx->manifest->files, ncap * sizeof(sbx_file_entry_t));
+        if (!n) return SBX_ERR_NOMEM;
+        ctx->manifest->files = n;
+        ctx->file_cap = ncap;
+    }
+
+    sbx_file_entry_t *fe = &ctx->manifest->files[ctx->manifest->file_count++];
+    memset(fe, 0, sizeof(*fe));
+    snprintf(fe->path, sizeof(fe->path), "%s", rel_path);
+    fe->size     = size_hint;
+    fe->mtime_ms = mtime_ms;
+    fe->mode     = mode;
+    fe->deleted  = false;
+
+    chunk_ingest_ctx_t cctx = {
+        .fkeys = ctx->fkeys,
+        .store = ctx->store,
+        .entry = fe,
+        .chunk_cap = 0,
+        .blob_buf = ctx->blob_buf
+    };
+    uint64_t total_sz = 0;
+    sbx_err_t err = sbx_cdc_chunk_file(full_path, on_file_chunk, &cctx, &total_sz);
+    if (err != SBX_OK) return err;
+    fe->size = total_sz;
+
+    uint8_t fhash[SBX_HASH_LEN];
+    if (fe->chunk_count == 0) {
+        sbx_blake3((const uint8_t *)"", 0, fhash);
+    } else {
+        size_t cat_len = fe->chunk_count * SBX_HEX_HASH_LEN;
+        uint8_t *cat = (uint8_t *)malloc(cat_len);
+        if (!cat) return SBX_ERR_NOMEM;
+        for (size_t i = 0; i < fe->chunk_count; i++) {
+            memcpy(cat + i * SBX_HEX_HASH_LEN, fe->chunks[i].pt_hash, SBX_HEX_HASH_LEN);
+        }
+        sbx_blake3(cat, cat_len, fhash);
+        free(cat);
+    }
+    sbx_bytes_to_hex(fhash, SBX_HASH_LEN, fe->file_hash);
+    return SBX_OK;
+}
+
+static bool should_ignore_name(const char *name) {
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return true;
+    if (strncmp(name, ".syncbox", 8) == 0) return true;
+    if (strcmp(name, "desktop.ini") == 0 || strcmp(name, "Desktop.ini") == 0) return true;
+    if (strcmp(name, "Thumbs.db") == 0) return true;
+    return false;
+}
+
 static sbx_err_t scan_dir_recursive(scan_ctx_t *ctx, const char *rel_prefix) {
     char dir_path[SBX_MAX_PATH];
     if (rel_prefix[0]) {
@@ -482,15 +547,54 @@ static sbx_err_t scan_dir_recursive(scan_ctx_t *ctx, const char *rel_prefix) {
         snprintf(dir_path, sizeof(dir_path), "%s", ctx->root_dir);
     }
 
+#if defined(_WIN32)
+    char pattern[SBX_MAX_PATH + 4];
+    snprintf(pattern, sizeof(pattern), "%s/*", dir_path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        return (e == ERROR_FILE_NOT_FOUND) ? SBX_OK : SBX_ERR_IO;
+    }
+    do {
+        if (should_ignore_name(fd.cFileName)) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+
+        char rel_path[SBX_MAX_PATH];
+        if (rel_prefix[0]) {
+            snprintf(rel_path, sizeof(rel_path), "%s/%s", rel_prefix, fd.cFileName);
+        } else {
+            snprintf(rel_path, sizeof(rel_path), "%s", fd.cFileName);
+        }
+
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            sbx_err_t err = scan_dir_recursive(ctx, rel_path);
+            if (err != SBX_OK) {
+                FindClose(h);
+                return err;
+            }
+        } else {
+            char full_path[SBX_MAX_PATH];
+            snprintf(full_path, sizeof(full_path), "%s/%s", ctx->root_dir, rel_path);
+            uint64_t fsz = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+            uint64_t ft = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+            uint64_t mtime_ms = (ft > 116444736000000000ULL) ? ((ft - 116444736000000000ULL) / 10000ULL) : 0;
+            sbx_err_t err = ingest_regular_file(ctx, rel_path, full_path, fsz, mtime_ms, 0644);
+            if (err != SBX_OK) {
+                FindClose(h);
+                return err;
+            }
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return SBX_OK;
+#else
     DIR *d = opendir(dir_path);
     if (!d) return SBX_ERR_IO;
 
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        /* Ignore temporary syncbox files and metadata */
-        if (strncmp(ent->d_name, ".syncbox", 8) == 0) continue;
-        if (strcmp(ent->d_name, "desktop.ini") == 0) continue;
+        if (should_ignore_name(ent->d_name)) continue;
 
         char rel_path[SBX_MAX_PATH];
         if (rel_prefix[0]) {
@@ -512,63 +616,24 @@ static sbx_err_t scan_dir_recursive(scan_ctx_t *ctx, const char *rel_prefix) {
                 return err;
             }
         } else if (S_ISREG(st.st_mode)) {
-            if (ctx->manifest->file_count == ctx->file_cap) {
-                size_t ncap = ctx->file_cap == 0 ? 16 : ctx->file_cap * 2;
-                sbx_file_entry_t *n = (sbx_file_entry_t *)realloc(ctx->manifest->files, ncap * sizeof(sbx_file_entry_t));
-                if (!n) {
-                    closedir(d);
-                    return SBX_ERR_NOMEM;
-                }
-                ctx->manifest->files = n;
-                ctx->file_cap = ncap;
-            }
-
-            sbx_file_entry_t *fe = &ctx->manifest->files[ctx->manifest->file_count++];
-            memset(fe, 0, sizeof(*fe));
-            snprintf(fe->path, sizeof(fe->path), "%s", rel_path);
-            fe->size     = (uint64_t)st.st_size;
-            fe->mtime_ms = (uint64_t)st.st_mtime * 1000ULL;
-            fe->mode     = (uint32_t)(st.st_mode & 0777);
-            fe->deleted  = false;
-
-            chunk_ingest_ctx_t cctx = {
-                .fkeys = ctx->fkeys,
-                .store = ctx->store,
-                .entry = fe,
-                .chunk_cap = 0,
-                .blob_buf = ctx->blob_buf
-            };
-            uint64_t total_sz = 0;
-            sbx_err_t err = sbx_cdc_chunk_file(full_path, on_file_chunk, &cctx, &total_sz);
+            sbx_err_t err = ingest_regular_file(
+                ctx,
+                rel_path,
+                full_path,
+                (uint64_t)st.st_size,
+                (uint64_t)st.st_mtime * 1000ULL,
+                (uint32_t)(st.st_mode & 0777)
+            );
             if (err != SBX_OK) {
                 closedir(d);
                 return err;
             }
-            fe->size = total_sz;
-
-            /* Compute overall file_hash from the ordered list of plaintext chunk hashes */
-            uint8_t fhash[SBX_HASH_LEN];
-            if (fe->chunk_count == 0) {
-                sbx_blake3((const uint8_t *)"", 0, fhash);
-            } else {
-                size_t cat_len = fe->chunk_count * SBX_HEX_HASH_LEN;
-                uint8_t *cat = (uint8_t *)malloc(cat_len);
-                if (!cat) {
-                    closedir(d);
-                    return SBX_ERR_NOMEM;
-                }
-                for (size_t i = 0; i < fe->chunk_count; i++) {
-                    memcpy(cat + i * SBX_HEX_HASH_LEN, fe->chunks[i].pt_hash, SBX_HEX_HASH_LEN);
-                }
-                sbx_blake3(cat, cat_len, fhash);
-                free(cat);
-            }
-            sbx_bytes_to_hex(fhash, SBX_HASH_LEN, fe->file_hash);
         }
     }
 
     closedir(d);
     return SBX_OK;
+#endif
 }
 
 static int cmp_file_entry(const void *a, const void *b) {
@@ -858,7 +923,7 @@ sbx_err_t sbx_manifest_apply_to_folder(
             free(plain_buf);
             return SBX_ERR_IO;
         }
-        if (rename(tmp_path, full_path) != 0) {
+        if (sbx_atomic_replace(tmp_path, full_path) != SBX_OK) {
             unlink(tmp_path);
             free(plain_buf);
             return SBX_ERR_IO;

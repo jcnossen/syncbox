@@ -1,24 +1,111 @@
 #include "syncbox/net.h"
 #include "syncbox/crypto.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <winhttp.h>
+
+typedef SOCKET sbx_sock_t;
+#define SBX_INVALID_SOCK INVALID_SOCKET
+#define sbx_close_sock(s) closesocket(s)
+typedef int sbx_socklen_t;
+
+#ifndef ETIMEDOUT
+#define ETIMEDOUT 138
+#endif
+
+typedef CRITICAL_SECTION pthread_mutex_t;
+typedef CONDITION_VARIABLE pthread_cond_t;
+typedef HANDLE pthread_t;
+
+static void pthread_mutex_init(pthread_mutex_t *m, void *attr) { (void)attr; InitializeCriticalSection(m); }
+static void pthread_mutex_lock(pthread_mutex_t *m) { EnterCriticalSection(m); }
+static void pthread_mutex_unlock(pthread_mutex_t *m) { LeaveCriticalSection(m); }
+static void pthread_mutex_destroy(pthread_mutex_t *m) { DeleteCriticalSection(m); }
+
+static void pthread_cond_init(pthread_cond_t *c, void *attr) { (void)attr; InitializeConditionVariable(c); }
+static void pthread_cond_broadcast(pthread_cond_t *c) { WakeAllConditionVariable(c); }
+static void pthread_cond_destroy(pthread_cond_t *c) { (void)c; }
+
+static int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abstime) {
+    uint64_t end_ms = (uint64_t)abstime->tv_sec * 1000ULL + (uint64_t)(abstime->tv_nsec / 1000000L);
+    uint64_t now_ms = sbx_now_ms();
+    DWORD rem = (end_ms > now_ms) ? (DWORD)(end_ms - now_ms) : 0;
+    return SleepConditionVariableCS(c, m, rem) ? 0 : ETIMEDOUT;
+}
+
+typedef struct {
+    void *(*fn)(void *);
+    void *arg;
+} win_thread_arg_t;
+
+static DWORD WINAPI win_thread_trampoline(LPVOID p) {
+    win_thread_arg_t *ta = (win_thread_arg_t *)p;
+    void *(*fn)(void *) = ta->fn;
+    void *arg = ta->arg;
+    free(ta);
+    fn(arg);
+    return 0;
+}
+
+static int pthread_create(pthread_t *t, void *attr, void *(*fn)(void *), void *arg) {
+    (void)attr;
+    win_thread_arg_t *ta = (win_thread_arg_t *)malloc(sizeof(*ta));
+    if (!ta) return -1;
+    ta->fn = fn;
+    ta->arg = arg;
+    HANDLE h = CreateThread(NULL, 0, win_thread_trampoline, ta, 0, NULL);
+    if (!h) { free(ta); return -1; }
+    *t = h;
+    return 0;
+}
+
+static void pthread_join(pthread_t t, void **ret) {
+    (void)ret;
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+}
+
+static void ensure_wsa(void) {
+    static LONG initialized = 0;
+    if (InterlockedCompareExchange(&initialized, 1, 0) == 0) {
+        WSADATA wsa;
+        (void)WSAStartup(MAKEWORD(2, 2), &wsa);
+    }
+}
+#else
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <pthread.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
-#include <time.h>
 #include <unistd.h>
+
+typedef int sbx_sock_t;
+#define SBX_INVALID_SOCK (-1)
+#define sbx_close_sock(s) close(s)
+typedef socklen_t sbx_socklen_t;
+
+static void ensure_wsa(void) {}
 
 #ifdef SBX_HAVE_OPENSSL
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#endif
 #endif
 
 /* =========================================================================
@@ -144,8 +231,8 @@ typedef struct {
 } pending_rpc_t;
 
 struct sbx_udp_peer {
-    int            sock;
-    int            mcast_sock;
+    sbx_sock_t     sock;
+    sbx_sock_t     mcast_sock;
     uint16_t       port;
     char           device_id[SBX_DEVICE_ID_LEN + 1];
     char           vault_id_hex[SBX_HEX_HASH_LEN + 1];
@@ -185,14 +272,14 @@ static sbx_err_t ep_to_sockaddr(const sbx_endpoint_t *ep, struct sockaddr_in *sa
     return SBX_OK;
 }
 
-static void send_pkt(int sock, const struct sockaddr_in *dst, const sbx_pkt_hdr_t *h, const void *payload) {
+static void send_pkt(sbx_sock_t sock, const struct sockaddr_in *dst, const sbx_pkt_hdr_t *h, const void *payload) {
     uint8_t buf[SBX_HDR_LEN + 1400];
     if (h->payload_len > 1400) return;
     encode_hdr(buf, h);
     if (h->payload_len > 0 && payload) {
         memcpy(buf + SBX_HDR_LEN, payload, h->payload_len);
     }
-    (void)sendto(sock, buf, SBX_HDR_LEN + h->payload_len, 0,
+    (void)sendto(sock, (const char *)buf, (int)(SBX_HDR_LEN + h->payload_len), 0,
                  (const struct sockaddr *)dst, sizeof(*dst));
 }
 
@@ -430,8 +517,7 @@ static void handle_sbx_packet(sbx_udp_peer_t *peer, const uint8_t *buf, size_t l
                 send_pkt(peer->sock, from, &fh, flen > 0 ? (blob + off) : NULL);
                 /* Gentle pacing every 32 frags to avoid UDP receive buffer drops */
                 if ((seq & 31) == 31) {
-                    struct timespec ts = { 0, 500000 }; /* 0.5ms */
-                    nanosleep(&ts, NULL);
+                    sbx_sleep_ms(1);
                 }
             }
             free(blob);
@@ -752,11 +838,18 @@ static void *udp_worker_thread(void *arg) {
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(peer->sock, &rfds);
+#if defined(_WIN32)
+        int maxfd = 0;
+        if (peer->mcast_sock != SBX_INVALID_SOCK) {
+            FD_SET(peer->mcast_sock, &rfds);
+        }
+#else
         int maxfd = peer->sock;
-        if (peer->mcast_sock >= 0) {
+        if (peer->mcast_sock != SBX_INVALID_SOCK) {
             FD_SET(peer->mcast_sock, &rfds);
             if (peer->mcast_sock > maxfd) maxfd = peer->mcast_sock;
         }
+#endif
 
         struct timeval tv = { 0, 50000 }; /* 50 ms */
         int n = select(maxfd + 1, &rfds, NULL, NULL, &tv);
@@ -764,8 +857,8 @@ static void *udp_worker_thread(void *arg) {
 
         if (FD_ISSET(peer->sock, &rfds)) {
             struct sockaddr_in from;
-            socklen_t flen = sizeof(from);
-            ssize_t r = recvfrom(peer->sock, buf, sizeof(buf), 0, (struct sockaddr *)&from, &flen);
+            sbx_socklen_t flen = sizeof(from);
+            int r = (int)recvfrom(peer->sock, (char *)buf, (int)sizeof(buf), 0, (struct sockaddr *)&from, &flen);
             if (r >= 4) {
                 if (buf[0] == 'S' && buf[1] == 'B' && buf[2] == 'X' && buf[3] == '1') {
                     handle_sbx_packet(peer, buf, (size_t)r, &from);
@@ -775,10 +868,10 @@ static void *udp_worker_thread(void *arg) {
             }
         }
 
-        if (peer->mcast_sock >= 0 && FD_ISSET(peer->mcast_sock, &rfds)) {
+        if (peer->mcast_sock != SBX_INVALID_SOCK && FD_ISSET(peer->mcast_sock, &rfds)) {
             struct sockaddr_in from;
-            socklen_t flen = sizeof(from);
-            ssize_t r = recvfrom(peer->mcast_sock, buf, sizeof(buf), 0, (struct sockaddr *)&from, &flen);
+            sbx_socklen_t flen = sizeof(from);
+            int r = (int)recvfrom(peer->mcast_sock, (char *)buf, (int)sizeof(buf), 0, (struct sockaddr *)&from, &flen);
             if (r >= SBX_HDR_LEN && buf[0] == 'S' && buf[1] == 'B' && buf[2] == 'X' && buf[3] == '1') {
                 handle_sbx_packet(peer, buf, (size_t)r, &from);
             }
@@ -796,23 +889,24 @@ sbx_err_t sbx_udp_peer_start(
     sbx_udp_peer_t **out_peer
 ) {
     if (!device_id || !out_peer) return SBX_ERR_INVALID;
+    ensure_wsa();
 
     sbx_udp_peer_t *p = (sbx_udp_peer_t *)calloc(1, sizeof(sbx_udp_peer_t));
     if (!p) return SBX_ERR_NOMEM;
 
     p->sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (p->sock < 0) {
+    if (p->sock == SBX_INVALID_SOCK) {
         free(p);
         return SBX_ERR_NET;
     }
-    p->mcast_sock = -1;
+    p->mcast_sock = SBX_INVALID_SOCK;
 
     int reuse = 1;
-    setsockopt(p->sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    setsockopt(p->sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
     int rcvbuf = 2 * 1024 * 1024;
-    setsockopt(p->sock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    setsockopt(p->sock, SOL_SOCKET, SO_RCVBUF, (const char *)&rcvbuf, sizeof(rcvbuf));
     int sndbuf = 2 * 1024 * 1024;
-    setsockopt(p->sock, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    setsockopt(p->sock, SOL_SOCKET, SO_SNDBUF, (const char *)&sndbuf, sizeof(sndbuf));
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -821,22 +915,22 @@ sbx_err_t sbx_udp_peer_start(
     addr.sin_port = htons(listen_port);
 
     if (bind(p->sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(p->sock);
+        sbx_close_sock(p->sock);
         free(p);
         return SBX_ERR_NET;
     }
 
-    socklen_t alen = sizeof(addr);
+    sbx_socklen_t alen = sizeof(addr);
     if (getsockname(p->sock, (struct sockaddr *)&addr, &alen) == 0) {
         p->port = ntohs(addr.sin_port);
     }
 
     /* Best-effort LAN multicast listener socket on SBX_DEFAULT_LAN_PORT */
-    int ms = socket(AF_INET, SOCK_DGRAM, 0);
-    if (ms >= 0) {
-        setsockopt(ms, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    sbx_sock_t ms = socket(AF_INET, SOCK_DGRAM, 0);
+    if (ms != SBX_INVALID_SOCK) {
+        setsockopt(ms, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
 #ifdef SO_REUSEPORT
-        setsockopt(ms, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+        setsockopt(ms, SOL_SOCKET, SO_REUSEPORT, (const char *)&reuse, sizeof(reuse));
 #endif
         struct sockaddr_in maddr;
         memset(&maddr, 0, sizeof(maddr));
@@ -848,10 +942,10 @@ sbx_err_t sbx_udp_peer_start(
             memset(&mreq, 0, sizeof(mreq));
             inet_pton(AF_INET, SBX_LAN_MCAST_GROUP, &mreq.imr_multiaddr);
             mreq.imr_interface.s_addr = INADDR_ANY;
-            (void)setsockopt(ms, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+            (void)setsockopt(ms, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq, sizeof(mreq));
             p->mcast_sock = ms;
         } else {
-            close(ms);
+            sbx_close_sock(ms);
         }
     }
 
@@ -868,8 +962,8 @@ sbx_err_t sbx_udp_peer_start(
 
     if (pthread_create(&p->thread, NULL, udp_worker_thread, p) != 0) {
         p->running = false;
-        close(p->sock);
-        if (p->mcast_sock >= 0) close(p->mcast_sock);
+        sbx_close_sock(p->sock);
+        if (p->mcast_sock != SBX_INVALID_SOCK) sbx_close_sock(p->mcast_sock);
         pthread_mutex_destroy(&p->mu);
         pthread_cond_destroy(&p->cv);
         free(p);
@@ -887,8 +981,8 @@ void sbx_udp_peer_stop(sbx_udp_peer_t *peer) {
     for (int i = 0; i < MAX_INBOUND_PUTS; i++) {
         free_inbound_put(&peer->in_puts[i]);
     }
-    close(peer->sock);
-    if (peer->mcast_sock >= 0) close(peer->mcast_sock);
+    sbx_close_sock(peer->sock);
+    if (peer->mcast_sock != SBX_INVALID_SOCK) sbx_close_sock(peer->mcast_sock);
     pthread_mutex_destroy(&peer->mu);
     pthread_cond_destroy(&peer->cv);
     free(peer);
@@ -899,9 +993,10 @@ uint16_t sbx_udp_peer_port(const sbx_udp_peer_t *peer) {
 }
 
 sbx_err_t sbx_get_local_ip(char out_ip[64]) {
+    ensure_wsa();
     snprintf(out_ip, 64, "127.0.0.1");
-    int s = socket(AF_INET, SOCK_DGRAM, 0);
-    if (s < 0) return SBX_OK;
+    sbx_sock_t s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s == SBX_INVALID_SOCK) return SBX_OK;
     struct sockaddr_in dst;
     memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
@@ -909,12 +1004,12 @@ sbx_err_t sbx_get_local_ip(char out_ip[64]) {
     inet_pton(AF_INET, "1.1.1.1", &dst.sin_addr);
     if (connect(s, (struct sockaddr *)&dst, sizeof(dst)) == 0) {
         struct sockaddr_in local;
-        socklen_t len = sizeof(local);
+        sbx_socklen_t len = sizeof(local);
         if (getsockname(s, (struct sockaddr *)&local, &len) == 0) {
             inet_ntop(AF_INET, &local.sin_addr, out_ip, 64);
         }
     }
-    close(s);
+    sbx_close_sock(s);
     return SBX_OK;
 }
 
@@ -940,6 +1035,11 @@ static void release_rpc(pending_rpc_t *r) {
 }
 
 static void compute_abs_timeout(struct timespec *ts, int add_ms) {
+#if defined(_WIN32)
+    uint64_t end_ms = sbx_now_ms() + (uint64_t)add_ms;
+    ts->tv_sec = (time_t)(end_ms / 1000ULL);
+    ts->tv_nsec = (long)((end_ms % 1000ULL) * 1000000ULL);
+#else
     clock_gettime(CLOCK_REALTIME, ts);
     ts->tv_sec  += add_ms / 1000;
     ts->tv_nsec += (long)(add_ms % 1000) * 1000000L;
@@ -947,6 +1047,7 @@ static void compute_abs_timeout(struct timespec *ts, int add_ms) {
         ts->tv_sec += 1;
         ts->tv_nsec -= 1000000000L;
     }
+#endif
 }
 
 sbx_err_t sbx_stun_discover(
@@ -980,7 +1081,7 @@ sbx_err_t sbx_stun_discover(
     memcpy(r->stun_txid, req + 8, 12);
     pthread_mutex_unlock(&peer->mu);
 
-    (void)sendto(peer->sock, req, sizeof(req), 0, (struct sockaddr *)&dst, sizeof(dst));
+    (void)sendto(peer->sock, (const char *)req, (int)sizeof(req), 0, (struct sockaddr *)&dst, sizeof(dst));
 
     struct timespec ts;
     compute_abs_timeout(&ts, timeout_ms > 0 ? timeout_ms : 1500);
@@ -1025,7 +1126,7 @@ sbx_err_t sbx_lan_send_beacon(sbx_udp_peer_t *peer, uint16_t lan_port) {
     inet_pton(AF_INET, SBX_LAN_MCAST_GROUP, &mcast.sin_addr);
 
     unsigned char loop = 1;
-    setsockopt(peer->sock, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+    setsockopt(peer->sock, IPPROTO_IP, IP_MULTICAST_LOOP, (const char *)&loop, sizeof(loop));
     send_pkt(peer->sock, &mcast, &h, payload);
     return SBX_OK;
 }
@@ -1219,8 +1320,7 @@ sbx_err_t sbx_udp_put_chunk(
             };
             send_pkt(peer->sock, &dst, &fh, flen > 0 ? (blob + off) : NULL);
             if ((seq & 31) == 31) {
-                struct timespec pts = { 0, 500000 };
-                nanosleep(&pts, NULL);
+                sbx_sleep_ms(1);
             }
         }
 
@@ -1498,6 +1598,96 @@ static sbx_err_t http_request(
     parsed_url_t u;
     if (!parse_url(coord->base_url, &u)) return SBX_ERR_INVALID;
 
+#if defined(_WIN32)
+    wchar_t w_host[128], w_method[16], w_path[512];
+    char full_path[512];
+    snprintf(full_path, sizeof(full_path), "%s%s", u.base_path, path);
+    MultiByteToWideChar(CP_UTF8, 0, u.host, -1, w_host, 128);
+    MultiByteToWideChar(CP_UTF8, 0, method, -1, w_method, 16);
+    MultiByteToWideChar(CP_UTF8, 0, full_path, -1, w_path, 512);
+
+    HINTERNET hSession = WinHttpOpen(L"Syncbox/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) return SBX_ERR_NET;
+    WinHttpSetTimeouts(hSession, 5000, 5000, 10000, 10000);
+
+    HINTERNET hConnect = WinHttpConnect(hSession, w_host, (INTERNET_PORT)u.port, 0);
+    if (!hConnect) { WinHttpCloseHandle(hSession); return SBX_ERR_NET; }
+
+    DWORD flags = u.use_tls ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hReq = WinHttpOpenRequest(hConnect, w_method, w_path, NULL,
+                                        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!hReq) {
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return SBX_ERR_NET;
+    }
+
+    char hdrs[512];
+    snprintf(hdrs, sizeof(hdrs), "%s%s%s%s%s%s",
+             content_type ? "Content-Type: " : "", content_type ? content_type : "", content_type ? "\r\n" : "",
+             coord->auth_token[0] ? "Authorization: Bearer " : "",
+             coord->auth_token[0] ? coord->auth_token : "",
+             coord->auth_token[0] ? "\r\n" : "");
+    wchar_t w_hdrs[512];
+    MultiByteToWideChar(CP_UTF8, 0, hdrs, -1, w_hdrs, 512);
+
+    BOOL ok = WinHttpSendRequest(
+        hReq,
+        w_hdrs[0] ? w_hdrs : WINHTTP_NO_ADDITIONAL_HEADERS,
+        w_hdrs[0] ? (DWORD)-1 : 0,
+        (LPVOID)(req_len > 0 ? req_body : NULL),
+        (DWORD)req_len,
+        (DWORD)req_len,
+        0
+    );
+    if (ok) ok = WinHttpReceiveResponse(hReq, NULL);
+    if (!ok) {
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return SBX_ERR_NET;
+    }
+
+    DWORD status = 0, slen = sizeof(status);
+    WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX);
+    if (out_status) *out_status = (int)status;
+
+    size_t cap = 4096, total = 0;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) {
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return SBX_ERR_NOMEM;
+    }
+    DWORD avail = 0;
+    while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+        if (total + avail + 1 > cap) {
+            while (total + avail + 1 > cap) cap *= 2;
+            uint8_t *n = (uint8_t *)realloc(buf, cap);
+            if (!n) { free(buf); buf = NULL; break; }
+            buf = n;
+        }
+        DWORD read_n = 0;
+        if (!WinHttpReadData(hReq, buf + total, avail, &read_n) || read_n == 0) break;
+        total += read_n;
+    }
+    WinHttpCloseHandle(hReq);
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+
+    if (!buf) return SBX_ERR_NOMEM;
+    buf[total] = '\0';
+    if (out_body && out_len) {
+        *out_body = buf;
+        *out_len = total;
+    } else {
+        free(buf);
+    }
+    return SBX_OK;
+#else
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%u", (unsigned)u.port);
 
@@ -1652,6 +1842,7 @@ static sbx_err_t http_request(
     }
     free(resp);
     return SBX_OK;
+#endif
 }
 
 /* Tiny JSON string/number extraction helper for simple coordinator responses */
